@@ -237,3 +237,75 @@ func TestRegistryCommonHelpersAndResolutionContext(t *testing.T) {
 		t.Fatal("TypeOrigin.String mismatch")
 	}
 }
+
+func TestMatchUniqueNodeEdgeCases(t *testing.T) {
+	nA := graph.Node{UID: graph.GenerateNodeUID(graph.KindFunction, "a::Fn", 0), Kind: graph.KindFunction, Name: "Fn"}
+	nB := graph.Node{UID: graph.GenerateNodeUID(graph.KindFunction, "b::Fn", 0), Kind: graph.KindFunction, Name: "Fn"}
+	nZero := graph.Node{Kind: graph.KindFunction, Name: "Zero"}
+
+	sortedPair := []graph.UID{nA.UID, nB.UID}
+	slices.SortFunc(sortedPair, func(a, b graph.UID) int { return a.Compare(b) })
+
+	tests := []struct {
+		name      string
+		nodes     []graph.Node
+		filter    func(graph.Node) bool
+		wantUID   graph.UID
+		wantOK    bool
+		wantCands []graph.UID
+	}{
+		{
+			name:      "nil slice",
+			nodes:     nil,
+			wantOK:    false,
+			wantCands: nil,
+		},
+		{
+			name:      "empty slice",
+			nodes:     []graph.Node{},
+			wantOK:    false,
+			wantCands: nil,
+		},
+		{
+			name:      "filter rejects all",
+			nodes:     []graph.Node{nA, nB},
+			filter:    func(n graph.Node) bool { return n.Kind == graph.KindClass },
+			wantOK:    false,
+			wantCands: nil,
+		},
+		{
+			name:      "single node without filter",
+			nodes:     []graph.Node{nA},
+			wantUID:   nA.UID,
+			wantOK:    true,
+			wantCands: []graph.UID{nA.UID},
+		},
+		{
+			name:      "zero UIDs excluded while deduplicating and sorting",
+			nodes:     []graph.Node{nB, nZero, nA, nB},
+			wantOK:    false,
+			wantCands: sortedPair,
+		},
+		{
+			name:      "multiple zero-UID matches produce empty candidateUIDs",
+			nodes:     []graph.Node{nZero, nZero},
+			wantOK:    false,
+			wantCands: []graph.UID{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok, cands := MatchUniqueNode(tc.nodes, tc.filter)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v (got=%+v, cands=%v)", ok, tc.wantOK, got, cands)
+			}
+			if got.UID != tc.wantUID {
+				t.Fatalf("unique.UID = %v, want %v", got.UID, tc.wantUID)
+			}
+			if !slices.Equal(cands, tc.wantCands) {
+				t.Fatalf("candidateUIDs = %v, want %v", cands, tc.wantCands)
+			}
+		})
+	}
+}
