@@ -13,6 +13,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   check-paths:
@@ -80,21 +81,60 @@ jobs:
         run: |
           git clone --depth 1 --branch 3.1.0 https://github.com/pallets/flask.git /tmp/flask-repo
 
+      - name: Fetch latest main baseline report (if available)
+        if: github.event_name == 'pull_request_review' || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p .ggctx-baseline
+          RUN_ID=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow accuracy-eval.yml \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId \
+            --jq '.[0].databaseId // empty' 2>/dev/null || true)
+          if [ -n "${RUN_ID}" ]; then
+            echo "Downloading baseline accuracy-report from main run ${RUN_ID}"
+            gh run download "${RUN_ID}" \
+              --repo "${{ github.repository }}" \
+              --name accuracy-report \
+              --dir .ggctx-baseline 2>/dev/null || true
+          else
+            echo "No successful main accuracy-eval run found; skipping baseline download."
+          fi
+
       - name: Run ggctx-bench accuracy & multi-tool evaluation on Flask
         shell: bash
         run: |
           mkdir -p artifacts
+          BASELINE_FILE=""
+          if [ -f .ggctx-baseline/accuracy-report.json ]; then
+            BASELINE_FILE=".ggctx-baseline/accuracy-report.json"
+          elif [ -f .ggctx-baseline/artifacts/accuracy-report.json ]; then
+            BASELINE_FILE=".ggctx-baseline/artifacts/accuracy-report.json"
+          fi
+          BASELINE_ARGS=()
+          if [ -n "${BASELINE_FILE}" ]; then
+            BASELINE_ARGS=(--baseline-json "${BASELINE_FILE}" --baseline-optional)
+          fi
           go run ./cmd/ggctx-bench \
             --corpus custom \
             --repo /tmp/flask-repo/src/flask \
             --tools gographctx,scip,ctags,ripgrep \
             --out-json artifacts/accuracy-report.json \
-            --out-md artifacts/accuracy-report.md
+            --out-md artifacts/accuracy-report.md \
+            ${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"}
           cat artifacts/accuracy-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload accuracy evaluation report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: accuracy-report
           path: artifacts/
+          if-no-files-found: warn
           retention-days: 30

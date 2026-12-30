@@ -71,7 +71,7 @@ jobs:
         run: |
           BASE_TAG="${{ github.event.inputs.baseline_tag }}"
           if [ -z "${BASE_TAG}" ]; then
-            BASE_TAG=$(gh release list --limit 5 --json tagName --jq '.[].tagName' | grep -v "^${GITHUB_REF_NAME}$" | head -n 1 || true)
+            BASE_TAG=$(gh release list --limit 5 --json tagName --jq '.[].tagName' 2>/dev/null | grep -v "^${GITHUB_REF_NAME}$" | head -n 1 || true)
           fi
           if [ -n "${BASE_TAG}" ]; then
             echo "Comparing against baseline tag: ${BASE_TAG}"
@@ -81,9 +81,9 @@ jobs:
       - name: Run full SLA & multi-tool benchmark suite (Flask + Go-1k)
         shell: bash
         run: |
-          BASE_ARGS=""
+          BASE_ARGS=()
           if [ -f artifacts/baseline/bench-report.json ]; then
-            BASE_ARGS="--baseline-json artifacts/baseline/bench-report.json --max-regression 0.20"
+            BASE_ARGS=(--baseline-json artifacts/baseline/bench-report.json --baseline-optional --max-regression 0.20)
           fi
           ./artifacts/ggctx-bench \
             --corpus flask-synth \
@@ -91,7 +91,7 @@ jobs:
             --tools all \
             --out-json artifacts/bench-report.json \
             --out-md artifacts/bench-report.md \
-            ${BASE_ARGS} \
+            ${BASE_ARGS[@]+"${BASE_ARGS[@]}"} \
             --assert-sla
 
       - name: Compute benchstat micro-benchmark delta
@@ -113,10 +113,12 @@ jobs:
           cat artifacts/micro-benchstat.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: release-benchmark-report-${{ github.ref_name }}
           path: artifacts/
+          if-no-files-found: warn
           retention-days: 90
 
       - name: Attach benchmark reports to GitHub Release

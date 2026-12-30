@@ -90,3 +90,181 @@ func TestResolveCLIBinaryPath(t *testing.T) {
 		t.Fatalf("resolved %q does not point to %q", resolved, binFile)
 	}
 }
+
+func TestLoadBaselineReport(t *testing.T) {
+	tmpDir := t.TempDir()
+	validPath := filepath.Join(tmpDir, "baseline.json")
+	validJSON := `{"corpus":"flask-synth","performance":{"flask":{"duration_ms":420,"peak_rss_mb":45}}}`
+	if err := os.WriteFile(validPath, []byte(validJSON), 0o600); err != nil {
+		t.Fatalf("write valid baseline: %v", err)
+	}
+	badPath := filepath.Join(tmpDir, "malformed.json")
+	if err := os.WriteFile(badPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("write malformed baseline: %v", err)
+	}
+	emptyFilePath := filepath.Join(tmpDir, "empty.json")
+	if err := os.WriteFile(emptyFilePath, []byte("   \n"), 0o600); err != nil {
+		t.Fatalf("write empty baseline: %v", err)
+	}
+	missingPath := filepath.Join(tmpDir, "missing.json")
+
+	tests := []struct {
+		name         string
+		path         string
+		allowMissing bool
+		wantNil      bool
+		wantErr      bool
+		wantFlaskMs  float64
+	}{
+		{
+			name:         "empty path returns nil without error",
+			path:         "   ",
+			allowMissing: false,
+			wantNil:      true,
+		},
+		{
+			name:         "valid json loads baseline",
+			path:         validPath,
+			allowMissing: false,
+			wantFlaskMs:  420,
+		},
+		{
+			name:         "missing file with allowMissing returns nil without error",
+			path:         missingPath,
+			allowMissing: true,
+			wantNil:      true,
+		},
+		{
+			name:         "empty file with allowMissing returns nil without error",
+			path:         emptyFilePath,
+			allowMissing: true,
+			wantNil:      true,
+		},
+		{
+			name:         "empty file without allowMissing returns error",
+			path:         emptyFilePath,
+			allowMissing: false,
+			wantErr:      true,
+		},
+		{
+			name:         "missing file without allowMissing returns error",
+			path:         missingPath,
+			allowMissing: false,
+			wantErr:      true,
+		},
+		{
+			name:         "malformed json still errors when allowMissing is true",
+			path:         badPath,
+			allowMissing: true,
+			wantErr:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rep, err := loadBaselineReport(tc.path, tc.allowMissing)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr=%v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if tc.wantNil {
+				if rep != nil {
+					t.Fatalf("got %+v, want nil", rep)
+				}
+				return
+			}
+			if rep == nil || rep.Performance.Flask.DurationMs != tc.wantFlaskMs {
+				t.Fatalf("got %+v, want Flask.DurationMs=%.1f", rep, tc.wantFlaskMs)
+			}
+		})
+	}
+}
+
+func TestCompareBaselineDeltaFormattingTable(t *testing.T) {
+	t.Run("mixed improvements, exact threshold, zero prev/cur skips, and accuracy section", func(t *testing.T) {
+		prev := FullBenchReport{
+			Performance: bench.PerfSuiteResult{
+				Flask:        bench.RepoIndexMetric{DurationMs: 500, PeakRSSMB: 50},
+				Go1k:         bench.RepoIndexMetric{DurationMs: 1000, PeakRSSMB: 100},
+				MCPQueries:   bench.LatencySummary{P95Ms: 4.0},
+				BinarySizeMB: 0, // absent in older baseline
+			},
+		}
+		cur := FullBenchReport{
+			Corpus:  "custom",
+			Targets: bench.DefaultSLATargets(),
+			Performance: bench.PerfSuiteResult{
+				Flask:        bench.RepoIndexMetric{DurationMs: 400, PeakRSSMB: 50}, // -20.0% OK
+				Go1k:         bench.RepoIndexMetric{DurationMs: 1250, PeakRSSMB: 0}, // +25.0% REGRESSED; cur==0 skipped
+				MCPQueries:   bench.LatencySummary{P95Ms: 4.8},                      // exact +20.0% boundary -> OK
+				BinarySizeMB: 18,                                                    // prev==0 -> skipped (no +Inf%)
+			},
+			Accuracy: &bench.AccuracyReport{
+				Corpus:           "custom",
+				GroundTruthEdges: 10,
+				MatchedCertain:   9,
+				PrecisionCertain: 0.90,
+				Recall:           0.90,
+				StrongTierRatio:  0.90,
+			},
+		}
+
+		deltas, breaches := CompareBaseline(cur, prev, 0.20)
+		if len(deltas) != 4 {
+			t.Fatalf("expected 4 deltas (skipping prev==0 and cur==0), got %d (%+v)", len(deltas), deltas)
+		}
+		if len(breaches) != 1 || breaches[0] != "go_1k_index_ms regressed +25.0% (1000.00 -> 1250.00)" {
+			t.Fatalf("unexpected breaches: %v", breaches)
+		}
+
+		cur.BaselineDeltas = deltas
+		cur.RegressionBreaches = breaches
+		md := RenderMarkdownReport(cur)
+
+		for _, want := range []string{
+			"## 2. Accuracy Validation vs SCIP Compiler Oracle",
+			"| custom | 10 | 9 | 90.0% | 90.0% | 90.0% |",
+			"## 4. Release-over-Release Baseline Comparison",
+			"| flask_index_ms | 500.00 | 400.00 | -20.0% | OK |",
+			"| flask_rss_mb | 50.00 | 50.00 | +0.0% | OK |",
+			"| go_1k_index_ms | 1000.00 | 1250.00 | +25.0% | REGRESSED |",
+			"| mcp_query_p95_ms | 4.00 | 4.80 | +20.0% | OK |",
+		} {
+			if !strings.Contains(md, want) {
+				t.Fatalf("missing %q in markdown:\n%s", want, md)
+			}
+		}
+		for _, omit := range []string{"go_1k_rss_mb", "binary_size_mb"} {
+			if strings.Contains(md, omit) {
+				t.Fatalf("did not expect skipped metric %q in markdown:\n%s", omit, md)
+			}
+		}
+	})
+
+	t.Run("empty JSON object baseline yields zero deltas and omits section 4", func(t *testing.T) {
+		emptyObjPath := filepath.Join(t.TempDir(), "empty-obj.json")
+		if err := os.WriteFile(emptyObjPath, []byte("{}"), 0o600); err != nil {
+			t.Fatalf("write empty json object: %v", err)
+		}
+		prev, err := loadBaselineReport(emptyObjPath, true)
+		if err != nil || prev == nil {
+			t.Fatalf("loadBaselineReport({}) = (%+v, %v), want non-nil, nil", prev, err)
+		}
+		cur := FullBenchReport{
+			Corpus:      "custom",
+			Targets:     bench.DefaultSLATargets(),
+			Performance: bench.PerfSuiteResult{Flask: bench.RepoIndexMetric{DurationMs: 400}},
+		}
+		deltas, breaches := CompareBaseline(cur, *prev, 0.20)
+		if len(deltas) != 0 || len(breaches) != 0 {
+			t.Fatalf("expected 0 deltas/breaches, got deltas=%+v breaches=%v", deltas, breaches)
+		}
+		cur.BaselineDeltas = deltas
+		md := RenderMarkdownReport(cur)
+		if strings.Contains(md, "Release-over-Release Baseline Comparison") {
+			t.Fatalf("did not expect section 4 when baseline has no metrics:\n%s", md)
+		}
+	})
+}

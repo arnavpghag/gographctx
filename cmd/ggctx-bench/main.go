@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -31,6 +33,7 @@ func runBenchCLI(ctx context.Context, args []string) int {
 	outJSON := fs.String("out-json", "", "path to write JSON benchmark report")
 	outMD := fs.String("out-md", "", "path to write Markdown benchmark report")
 	baselineJSON := fs.String("baseline-json", "", "optional previous FullBenchReport JSON for delta comparison")
+	baselineOptional := fs.Bool("baseline-optional", false, "warn and continue if --baseline-json is missing or empty")
 	maxRegression := fs.Float64("max-regression", 0.20, "maximum allowed fractional regression vs baseline (e.g. 0.20 = 20%)")
 	assertSLA := fs.Bool("assert-sla", false, "exit non-zero if GoGraphCtx SLA targets or accuracy/regression gates fail")
 
@@ -135,17 +138,16 @@ func runBenchCLI(ctx context.Context, args []string) int {
 	}
 
 	if *baselineJSON != "" {
-		data, rerr := os.ReadFile(*baselineJSON)
-		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "read baseline json: %v\n", rerr)
+		prev, berr := loadBaselineReport(*baselineJSON, *baselineOptional)
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", berr)
 			return 1
 		}
-		var prev FullBenchReport
-		if uerr := json.Unmarshal(data, &prev); uerr != nil {
-			fmt.Fprintf(os.Stderr, "unmarshal baseline json: %v\n", uerr)
-			return 1
+		if prev == nil {
+			fmt.Fprintf(os.Stderr, "warning: baseline json %s missing or empty; skipping delta comparison\n", *baselineJSON)
+		} else {
+			rep.BaselineDeltas, rep.RegressionBreaches = CompareBaseline(rep, *prev, *maxRegression)
 		}
-		rep.BaselineDeltas, rep.RegressionBreaches = CompareBaseline(rep, prev, *maxRegression)
 	}
 
 	md := RenderMarkdownReport(rep)
@@ -235,4 +237,28 @@ func writeReportFile(path string, data []byte) error {
 		return err
 	}
 	return os.WriteFile(path, data, 0o600)
+}
+
+func loadBaselineReport(path string, allowMissing bool) (*FullBenchReport, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if allowMissing && errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read baseline json: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		if allowMissing {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read baseline json: %s is empty", path)
+	}
+	var prev FullBenchReport
+	if err := json.Unmarshal(data, &prev); err != nil {
+		return nil, fmt.Errorf("unmarshal baseline json: %w", err)
+	}
+	return &prev, nil
 }
